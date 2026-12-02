@@ -9,6 +9,41 @@ use crate::player::view::PlayerView;
 use crate::store;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
+actions!(streamtube, [Reload]);
+
+/// Reloads the page: Cmd+R on macOS, Ctrl+R elsewhere, as in a browser (F5 goes through
+/// `on_key`, as do keyboard layouts the binding doesn't match, such as Cyrillic ones).
+pub fn bind_keys(cx: &mut App) {
+    let reload = if cfg!(target_os = "macos") { "cmd-r" } else { "ctrl-r" };
+    cx.bind_keys([KeyBinding::new(reload, Reload, Some("StreamTube"))]);
+}
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[cfg(target_os = "macos")]
+use crate::macos::{natural_scrolling, swipe_between_pages};
+#[cfg(not(target_os = "macos"))]
+fn swipe_between_pages() -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+fn natural_scrolling() -> bool {
+    true
+}
+
+/// A two-finger sideways swipe on the trackpad goes back or forward, as in a browser:
+/// how far it has gone, from the start of the touch to the fingers lifting.
+#[derive(Default)]
+struct Swipe {
+    tracking: bool,
+    dx: f32,
+    dy: f32,
+}
+
+/// How far the fingers travel for a swipe to go back or forward.
+const SWIPE_DISTANCE: f32 = 140.0;
+
 // ───────────────────────── routes ─────────────────────────
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -25,11 +60,15 @@ pub enum Route {
     Search(String),
     Channel(String),
     Watch { id: String, playlist: Option<String>, start: Option<f64> },
-    Settings,
+    Settings(settings::Section),
     Downloads,
 }
 
 impl Route {
+    pub fn settings() -> Self {
+        Self::Settings(settings::Section::General)
+    }
+
     fn title(&self) -> String {
         match self {
             Route::Home => t("Home").into(),
@@ -43,7 +82,7 @@ impl Route {
             Route::Search(q) => q.clone(),
             Route::Channel(_) => t("Channel").into(),
             Route::Watch { .. } => t("Watch").into(),
-            Route::Settings => t("Settings").into(),
+            Route::Settings(_) => t("Settings").into(),
             Route::Downloads => t("Downloads").into(),
         }
     }
@@ -51,7 +90,8 @@ impl Route {
 
 #[derive(Clone, Copy, Default)]
 pub struct UiState {
-    pub fullscreen: bool,
+    #[cfg(not(target_os = "macos"))]
+    fullscreen: bool,
     /// the Shorts page is showing
     pub shorts: bool,
     /// fullscreen layout inside the window, without OS fullscreen
@@ -195,6 +235,10 @@ pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
         open_in_new_tab(route, false, window, cx);
         return;
     }
+    navigate_in_current_tab(route, window, cx);
+}
+
+pub(crate) fn navigate_in_current_tab(route: Route, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.go(route, window, cx));
     }
@@ -223,13 +267,21 @@ pub fn go_back_keep_playing(window: &mut Window, cx: &mut App) {
             while matches!(a.history.last(), Some((Route::Watch { .. } | Route::Shorts(_), _))) {
                 a.history.pop();
             }
-            if a.history.is_empty() {
-                a.go(Route::Home, window, cx);
-            } else {
+            if !a.history.is_empty() {
                 a.back(window, cx);
+            } else {
+                a.go(Route::Home, window, cx);
             }
         });
     }
+}
+
+pub fn is_fullscreen(_window: &Window, _cx: &App) -> bool {
+    // The green traffic light can change fullscreen without a player action.
+    #[cfg(target_os = "macos")]
+    return _cx.global::<UiState>().windowed || _window.is_fullscreen();
+    #[cfg(not(target_os = "macos"))]
+    return _cx.global::<UiState>().fullscreen;
 }
 
 pub fn toggle_fullscreen(window: &mut Window, cx: &mut App) {
@@ -239,7 +291,10 @@ pub fn toggle_fullscreen(window: &mut Window, cx: &mut App) {
         // windowed fullscreen -> real fullscreen, the layout stays the same
         ui.windowed = false;
     } else {
-        ui.fullscreen = !ui.fullscreen;
+        #[cfg(not(target_os = "macos"))]
+        {
+            ui.fullscreen = !ui.fullscreen;
+        }
     }
     cx.refresh_windows();
 }
@@ -252,19 +307,32 @@ pub fn toggle_theater_mode(cx: &mut App) {
 /// The player fills the whole window (no top bar, sidebar or page) without going
 /// to OS fullscreen, like the "Windowed FullScreen" browser extension.
 pub fn toggle_windowed_fullscreen(window: &mut Window, cx: &mut App) {
+    let os_fullscreen = is_fullscreen(window, cx);
     let ui = cx.global_mut::<UiState>();
     if ui.windowed {
         ui.windowed = false;
-        ui.fullscreen = false;
-    } else if ui.fullscreen {
+        #[cfg(not(target_os = "macos"))]
+        {
+            ui.fullscreen = false;
+        }
+    } else if os_fullscreen {
         // real fullscreen -> windowed fullscreen
         window.toggle_fullscreen();
         ui.windowed = true;
     } else {
-        ui.fullscreen = true;
+        #[cfg(not(target_os = "macos"))]
+        {
+            ui.fullscreen = true;
+        }
         ui.windowed = true;
     }
     cx.refresh_windows();
+}
+
+pub fn is_current_page(id: EntityId, cx: &App) -> bool {
+    cx.try_global::<AppHandle>()
+        .and_then(|handle| handle.0.upgrade())
+        .is_some_and(|app| app.read(cx).page.entity_id() == id)
 }
 
 /// Leaves either kind of fullscreen.
@@ -272,9 +340,12 @@ pub fn exit_fullscreen(window: &mut Window, cx: &mut App) {
     let ui = cx.global_mut::<UiState>();
     if ui.windowed {
         ui.windowed = false;
-        ui.fullscreen = false;
+        #[cfg(not(target_os = "macos"))]
+        {
+            ui.fullscreen = false;
+        }
         cx.refresh_windows();
-    } else if ui.fullscreen {
+    } else if is_fullscreen(window, cx) {
         toggle_fullscreen(window, cx);
     }
 }
@@ -289,10 +360,6 @@ pub fn sync_watch_route(id: String, cx: &mut App) {
             }
         });
     }
-}
-
-pub fn is_current_page(page: EntityId, cx: &App) -> bool {
-    cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()).is_some_and(|app| app.read(cx).page.entity_id() == page)
 }
 
 pub fn has_autoplay_next(cx: &App) -> bool {
@@ -435,7 +502,7 @@ pub fn import_web_cookies(cx: &mut App) {
             }
             match res {
                 Ok(name) => {
-                    toast(cx, tf!("Connected as {0}. What you watch now shows in your YouTube history.", name));
+                    toast(cx, tf!("Connected as {0} for watch history and comment reactions.", name));
                     super::history::refresh_current(cx, false);
                 }
                 Err(e) => toast(cx, crate::ui::friendly_error(&format!("{e:#}"))),
@@ -746,7 +813,7 @@ impl Render for Shell {
         // music mode's "Now playing" shows the cover art unless the video is asked
         // for (fullscreen always shows the video)
         let has_slot = match a.route {
-            Route::Watch { .. } => !music.on || music.video || cx.global::<UiState>().fullscreen,
+            Route::Watch { .. } => !music.on || music.video || is_fullscreen(window, cx),
             Route::Shorts(_) => true,
             _ => false,
         };
@@ -773,6 +840,24 @@ impl Render for Shell {
             .children(main)
             .children(preview)
             .children(mini)
+            // trackpad swipes back / forward over the whole window, the video included
+            // (drawn above the page, it would keep them from the page's own listeners)
+            .child({
+                let app = self.app.downgrade();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let app = app.clone();
+                        window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = app.update(cx, |app, cx| app.on_swipe(ev, window, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full()
+            })
     }
 }
 
@@ -814,6 +899,9 @@ pub struct AppView {
     /// sidebar lists read from the database, refreshed when `store::generation` moves
     sidebar_cache: Option<SidebarData>,
     last_bounds_save: std::time::Instant,
+    swipe: Swipe,
+    /// the tab strip, which scrolls sideways itself
+    tabs_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     dialog: Option<Dialog>,
     /// the signed-in account's playlists for the Save dialog (None while loading)
     yt_playlists: Option<Vec<PlaylistItem>>,
@@ -1089,6 +1177,8 @@ impl AppView {
             shown_video: None,
             sidebar_cache: None,
             last_bounds_save: std::time::Instant::now(),
+            swipe: Swipe::default(),
+            tabs_bounds: Rc::default(),
             dialog: None,
             yt_playlists: None,
             yt_playlist_session: None,
@@ -1234,11 +1324,75 @@ impl AppView {
     }
 
     fn start_web_sign_in(&mut self, cx: &mut Context<Self>) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        if let Some(c) = self.web_login.cancel.take() {
-            c.store(true, Ordering::Relaxed);
+        self.reset_web_sign_in();
+        let Some((browser, executable)) = crate::api::web::find_browser() else {
+            #[cfg(target_os = "macos")]
+            if crate::api::safari::available() {
+                self.start_safari_sign_in(cx);
+                return;
+            }
+            self.web_login.error = Some(t(
+                "To connect watch history and comment reactions, use Chrome, Edge, Brave or Chromium, or import a cookies.txt file.",
+            ).into());
+            cx.notify();
+            return;
+        };
+        self.run_web_sign_in(
+            browser,
+            move |cancel, ready, confirmed| crate::api::web::browser_sign_in(executable, cancel, ready, confirmed),
+            || {},
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_safari_sign_in(&mut self, cx: &mut Context<Self>) {
+        use crate::api::safari::Pending;
+
+        self.reset_web_sign_in();
+        let pending = match Pending::new() {
+            Ok(pending) => pending,
+            Err(_) => {
+                self.web_login.error = Some("Couldn't start the Safari connection. Please try again.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let request = pending.request();
+        self.run_web_sign_in(
+            "Safari".into(),
+            // the extension reads the open YouTube tab: no channel to confirm
+            move |cancel, _, _| {
+                Pending::open_safari()?;
+                pending.wait(&cancel)
+            },
+            move || request.notify_extension(),
+            cx,
+        );
+    }
+
+    fn reset_web_sign_in(&mut self) {
+        if let Some(cancel) = self.web_login.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         self.web_login.attempt += 1;
+        self.dialog = Some(Dialog::WebSignIn);
+        self.web_login.error = None;
+        self.web_login.browser = None;
+    }
+
+    fn run_web_sign_in(
+        &mut self,
+        browser: String,
+        // (cancel, ready to confirm the channel, confirmed)
+        connect: impl FnOnce(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) -> anyhow::Result<String>
+            + Send
+            + 'static,
+        heartbeat: impl Fn() + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let attempt = self.web_login.attempt;
         let cancel = Arc::new(AtomicBool::new(false));
         self.web_login.cancel = Some(cancel.clone());
@@ -1246,37 +1400,40 @@ impl AppView {
         self.web_login.channel_ready = ready.clone();
         let confirmed = Arc::new(AtomicBool::new(false));
         self.web_login.channel_confirmed = confirmed.clone();
-        self.web_login.error = None;
-        self.web_login.browser = crate::api::web::browser_name();
-        self.dialog = Some(Dialog::WebSignIn);
+        self.web_login.browser = Some(browser);
         cx.notify();
-        // closing the dialog any way at all stops the sign-in and closes the browser
+        // Closing the dialog ends the connection attempt.
         let watch = cancel.clone();
         let channel_ready = ready.clone();
         cx.spawn(async move |this, cx| {
             let mut showed_channel = false;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
-                if watch.load(Ordering::Relaxed) { return; }
+                if watch.load(Ordering::Relaxed) {
+                    return;
+                }
                 let changed = !showed_channel && channel_ready.load(Ordering::Relaxed);
                 let open = this.update(cx, |t, cx| {
-                    let open = t.web_login.attempt == attempt && matches!(t.dialog, Some(Dialog::WebSignIn));
-                    if open && changed { cx.notify(); }
+                    let open = t.web_login.attempt == attempt && t.web_login.cancel.is_some() && matches!(t.dialog, Some(Dialog::WebSignIn));
+                    if open && changed {
+                        cx.notify();
+                    }
                     open
                 }).unwrap_or(false);
                 if !open {
-                    watch.store(true, Ordering::Relaxed);
+                    watch.store(true, Ordering::Release);
                     return;
                 }
                 showed_channel |= changed;
+                heartbeat();
             }
         })
         .detach();
         cx.spawn(async move |this, cx| {
             let c2 = cancel.clone();
-            let res = blocking(move || crate::api::web::browser_sign_in(c2, ready, confirmed)).await;
+            let res = blocking(move || connect(c2, ready, confirmed)).await;
             let _ = this.update(cx, |t, cx| {
-                if t.web_login.attempt != attempt {
+                if t.web_login.attempt != attempt || cancel.load(Ordering::Acquire) {
                     return;
                 }
                 t.web_login.cancel = None;
@@ -1285,15 +1442,11 @@ impl AppView {
                         if matches!(t.dialog, Some(Dialog::WebSignIn)) {
                             t.dialog = None;
                         }
-                        toast(cx, tf!("Connected as {0}. What you watch now shows in your YouTube history.", name));
+                        toast(cx, tf!("Connected as {0} for watch history and comment reactions.", name));
                         super::history::refresh_current(cx, false);
                         cx.refresh_windows();
                     }
-                    Err(e) => {
-                        if !cancel.load(Ordering::Relaxed) {
-                            t.web_login.error = Some(crate::ui::friendly_error(&format!("{e:#}")));
-                        }
-                    }
+                    Err(e) => t.web_login.error = Some(crate::ui::friendly_error(&format!("{e:#}"))),
                 }
                 cx.notify();
             });
@@ -1304,14 +1457,17 @@ impl AppView {
     fn render_web_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
         use std::sync::atomic::Ordering;
         let p = pal(cx);
-        let browser = self.web_login.browser.clone().unwrap_or_else(|| "browser".into());
+        let browser = self.web_login.browser.as_deref().unwrap_or("browser");
+        let safari = browser == "Safari";
         let mut col = div().flex().flex_col().gap_4().child(
             div()
                 .flex()
                 .items_center()
                 .gap_3()
                 .child(icon("history").size_6().text_color(p.text))
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Connect your YouTube history"))),
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(
+                    t("Connect watch history and comment reactions"),
+                )),
         );
         let cookies_link = div()
             .id("wsi-cookies")
@@ -1329,25 +1485,33 @@ impl AppView {
             cx.notify();
         }));
         if let Some(err) = &self.web_login.error {
-            col = col.child(div().text_sm().text_color(p.text2).child(err.clone())).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(cookies_link)
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(cancel)
-                            .child(pill("wsi-retry", Some("refresh-cw"), "Try again", cx).on_click(cx.listener(|this, _, _, cx| this.start_web_sign_in(cx)))),
-                    ),
-            );
+            col = col
+                .child(div().text_sm().text_color(p.text2).child(err.clone()))
+                .when(self.web_login.browser.is_none() && !safari, |d| {
+                    d.child(div().flex().child(
+                        pill("wsi-chrome", Some("external-link"), "Get Chrome", cx)
+                            .on_click(|_, _, _| open_web("https://www.google.com/chrome/")),
+                    ))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(cookies_link)
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(cancel)
+                                .child(pill("wsi-retry", Some("refresh-cw"), "Try again", cx).on_click(cx.listener(|this, _, _, cx| this.start_web_sign_in(cx)))),
+                        ),
+                );
         } else if self.web_login.channel_ready.load(Ordering::Relaxed) {
             let confirmed = self.web_login.channel_confirmed.load(Ordering::Relaxed);
             col = col
                 .child(div().text_sm().text_color(p.text2).child(t(
-                    "In the browser, open your YouTube profile menu and choose the channel for your watch history.",
+                    "In the browser, open your YouTube profile menu and choose the channel to connect.",
                 )))
                 .child(div().flex().flex_wrap().justify_end().gap_2().child(cancel).child(
                     pill("wsi-use-channel", None, if confirmed { "Waiting for sign-in…" } else { "Use current YouTube channel" }, cx)
@@ -1365,19 +1529,31 @@ impl AppView {
                         .gap_2()
                         .text_sm()
                         .text_color(p.text2)
-                        .child(tf!("Sign in to YouTube in the {0} window that opened.", browser))
+                        .child(if safari {
+                            t("On the signed-in YouTube tab in Safari, open the matching Stream Tube extension and choose Connect YouTube.").into()
+                        } else if cfg!(target_os = "macos") {
+                            tf!("Sign in to YouTube in the {0} window that opened. It closes by itself when you're done.", browser)
+                        } else {
+                            tf!("Sign in to YouTube in the {0} window that opened.", browser)
+                        })
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text3)
-                                .child(t("Videos you watch in Stream Tube then show in your YouTube history, and your phone and TV resume them where you stopped. The window uses its own empty profile, which is deleted afterwards.")),
+                                .child(if safari {
+                                    t("Grant the extension access to YouTube to sync watch history and react to comments. The connection lasts until you quit Stream Tube or disconnect.")
+                                } else {
+                                    t("Videos you watch in Stream Tube then show in your YouTube history, and your phone and TV resume them where you stopped. The window uses its own empty profile, which is deleted afterwards.")
+                                })
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text3)
-                                .child(t("If Google says the browser or app may not be secure, use a cookies.txt file exported from a browser where you're signed in.")),
-                        ),
+                        .when(!safari, |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text3)
+                                    .child(t("If Google says the browser or app may not be secure, use a cookies.txt file exported from a browser where you're signed in.")),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -1388,6 +1564,13 @@ impl AppView {
                         .child(cancel),
                 )
                 .child(cookies_link);
+        }
+        #[cfg(target_os = "macos")]
+        if !safari && crate::api::safari::available() {
+            col = col.child(div().flex().child(
+                pill("wsi-safari", Some("globe"), "Use Safari", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_safari_sign_in(cx))),
+            ));
         }
         col.into_any_element()
     }
@@ -1490,10 +1673,10 @@ impl AppView {
                 .border_color(p.border)
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.link)
+                .text_color(p.accent_text)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
-                .child(icon("circle-user").size_5().text_color(p.link))
+                .child(icon("circle-user").size_5().text_color(p.accent_text))
                 .child(t("Sign in"))
                 .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx)))
                 .into_any_element();
@@ -1541,7 +1724,7 @@ impl AppView {
                     MenuItem::new("history", t("History"), |window, cx| navigate(Route::History, window, cx)),
                     MenuItem::new("list-video", t("Playlists"), |window, cx| navigate(Route::Library, window, cx)),
                     MenuItem::new("download", t("Downloads"), |window, cx| navigate(Route::Downloads, window, cx)),
-                    MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)),
+                    MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::settings(), window, cx)),
                     MenuItem::new("refresh-cw", t("Sync subscriptions"), |_, cx| {
                         cx.spawn(async move |cx| {
                             let res = blocking(crate::api::auth::sync_subscriptions).await;
@@ -1590,8 +1773,10 @@ impl AppView {
             return;
         }
         crate::ui::slot::clear_slot(cx);
-        if cx.global::<UiState>().fullscreen && !matches!(route, Route::Watch { .. } | Route::Shorts(_)) {
-            exit_fullscreen(window, cx);
+        self.leave_watch_fullscreen(&route, window, cx);
+        // youtube.com empties the search box when you go back to Home
+        if route == Route::Home && !self.search.read(cx).value().is_empty() {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
         // youtube.com empties the search box when you go back to Home
         if route == Route::Home && !self.search.read(cx).value().is_empty() {
@@ -1671,6 +1856,7 @@ impl AppView {
             self.activate_tab_player(index, cx);
         }
         let next = self.tabs[index].clone();
+        self.leave_watch_fullscreen(&next.route, window, cx);
         self.route = next.route;
         self.history = next.history;
         self.forward = next.forward;
@@ -1705,9 +1891,6 @@ impl AppView {
             _ => build_page(&self.route.clone(), window, cx),
         };
         crate::ui::slot::clear_slot(cx);
-        if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
-            exit_fullscreen(window, cx);
-        }
         window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1797,7 +1980,7 @@ impl AppView {
             Route::Search(_) => "search",
             Route::Channel(_) => "circle-user",
             Route::Watch { .. } => "play",
-            Route::Settings => "settings",
+            Route::Settings(_) => "settings",
             Route::Downloads => "download",
         }
     }
@@ -1823,6 +2006,7 @@ impl AppView {
 
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.tabs.len() < 2 && !store::settings_snapshot().always_show_tab_bar {
+            self.tabs_bounds.set(None);
             return None;
         }
         let p = pal(cx);
@@ -1837,7 +2021,11 @@ impl AppView {
             .bg(p.bg)
             .border_b_1()
             .border_color(p.border)
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .child({
+                let tabs_bounds = self.tabs_bounds.clone();
+                canvas(move |b, _, _| tabs_bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full()
+            });
         for i in 0..self.tabs.len() {
             let active = i == self.active_tab;
             let pinned = self.tabs[i].pinned;
@@ -1970,12 +2158,10 @@ impl AppView {
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.history.pop() {
             crate::ui::slot::clear_slot(cx);
+            self.leave_watch_fullscreen(&r, window, cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
             self.forward.push((cur_r, cur_p));
-            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
-                toggle_fullscreen(window, cx);
-            }
             // If we return to a watch page for a different video than is playing, rebuild it
             if let Route::Watch { id, .. } = &self.route {
                 let playing = player(cx).read(cx).video.as_ref().map(|v| v.id.clone());
@@ -1988,17 +2174,94 @@ impl AppView {
         }
     }
 
+    fn on_swipe(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // a mouse wheel has no touch, and other platforms don't report one
+        if !cfg!(target_os = "macos") || !ev.delta.precise() {
+            return;
+        }
+        match ev.touch_phase {
+            TouchPhase::Started => {
+                let over_tabs = self.tabs_bounds.get().is_some_and(|b| b.contains(&ev.position));
+                self.swipe = Swipe { tracking: !over_tabs && swipe_between_pages(), ..Default::default() };
+            }
+            TouchPhase::Moved if self.swipe.tracking => {
+                let d = ev.delta.pixel_delta(window.line_height());
+                self.swipe.dx += f32::from(d.x);
+                self.swipe.dy += f32::from(d.y);
+                // a page being scrolled up or down
+                if self.swipe.dy.abs() > 24.0 && self.swipe.dy.abs() > self.swipe.dx.abs() {
+                    self.swipe.tracking = false;
+                }
+                cx.notify();
+            }
+            TouchPhase::Ended if self.swipe.tracking => {
+                let swiped = self.swipe_progress().filter(|(_, progress)| *progress >= 1.0);
+                self.swipe = Swipe::default();
+                match swiped {
+                    Some((true, _)) => self.back(window, cx),
+                    Some((false, _)) => self.forward(window, cx),
+                    None => {}
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Back (true) or forward and how far towards going there, during a sideways swipe
+    /// that can go somewhere.
+    fn swipe_progress(&self) -> Option<(bool, f32)> {
+        let s = &self.swipe;
+        if !s.tracking || s.dx.abs() < 2.5 * s.dy.abs() {
+            return None;
+        }
+        // the fingers moving right go back; with natural scrolling the content follows them
+        let back = (s.dx > 0.0) == natural_scrolling();
+        let possible = if back { !self.history.is_empty() } else { !self.forward.is_empty() };
+        possible.then(|| (back, s.dx.abs() / SWIPE_DISTANCE))
+    }
+
+    /// The arrow that slides in from the window's edge during a swipe, filled once
+    /// letting go would go back or forward.
+    fn render_swipe(&self, cx: &App) -> Option<impl IntoElement> {
+        let (back, progress) = self.swipe_progress().filter(|(_, progress)| *progress > 0.15)?;
+        let p = pal(cx);
+        let ready = progress >= 1.0;
+        let offset = px(-44. + 60. * progress.min(1.0));
+        Some(deferred(
+            div()
+                .absolute()
+                .top(relative(0.5))
+                .mt(px(-22.))
+                .when(back, |d| d.left(offset))
+                .when(!back, |d| d.right(offset))
+                .size(px(44.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if ready { p.accent } else { p.chip })
+                .opacity(progress.min(1.0))
+                .child(icon(if back { "arrow-left" } else { "arrow-right" }).size_5().text_color(if ready { white() } else { p.text })),
+        ))
+    }
+
     pub fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.forward.pop() {
             crate::ui::slot::clear_slot(cx);
+            self.leave_watch_fullscreen(&r, window, cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
             self.history.push((cur_r, cur_p));
-            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
-                toggle_fullscreen(window, cx);
-            }
             window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
             cx.notify();
+        }
+    }
+
+    fn leave_watch_fullscreen(&self, next: &Route, window: &mut Window, cx: &mut App) {
+        let player_page = |r: &Route| matches!(r, Route::Watch { .. } | Route::Shorts(_));
+        if player_page(&self.route) && !player_page(next) && is_fullscreen(window, cx) {
+            exit_fullscreen(window, cx);
         }
     }
 
@@ -2086,8 +2349,20 @@ impl AppView {
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.set_global(OpenMenu(None));
         if let Route::Watch { id, playlist, .. } = self.route.clone() {
-            let t = player(cx).read(cx).time;
-            self.route = Route::Watch { id, playlist, start: Some(t) };
+            // the video too, as a browser reloads the whole page: its streams are fetched
+            // again and it carries on where it was (like the player's Retry)
+            let reloaded = player(cx).update(cx, |p, cx| {
+                let video = p.video.clone().filter(|v| v.id == id)?;
+                let t = p.time;
+                p.play(video, Some(t), cx);
+                Some(())
+            });
+            if reloaded.is_none() {
+                let t = player(cx).read(cx).time;
+                self.route = Route::Watch { id, playlist, start: Some(t) };
+            } else {
+                self.route = Route::Watch { id, playlist, start: None };
+            }
         }
         self.page = build_page(&self.route, window, cx);
         cx.notify();
@@ -2372,7 +2647,7 @@ impl AppView {
 
     fn capture_fullscreen_escape(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key == "escape"
-            && cx.global::<UiState>().fullscreen
+            && is_fullscreen(window, cx)
             && !self.dl_panel
             && self.dialog.is_none()
             && cx.global::<OpenMenu>().0.is_none()
@@ -2401,12 +2676,13 @@ impl AppView {
         let dialog_focused = self.dialog_input.read(cx).focus_handle(cx).is_focused(window);
         let k = shortcut_key(&ev.keystroke.key);
         let m = &ev.keystroke.modifiers;
-        if k == "f5" || (m.control && k == "r" && !search_focused && !dialog_focused) {
+        let primary = if cfg!(target_os = "macos") { m.platform } else { m.control };
+        if k == "f5" || (primary && k == "r" && !search_focused && !dialog_focused) {
             self.refresh(window, cx);
             return;
         }
-        // tabs: Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab next / previous, Ctrl+1..9 pick
-        if m.control && !m.alt {
+        // Use Command for tab shortcuts on macOS, with Control+Tab for cycling.
+        if (primary || (m.control && k == "tab")) && !m.alt {
             match k {
                 "t" if !m.shift => {
                     self.new_tab(Route::Home, true, window, cx);
@@ -2414,6 +2690,11 @@ impl AppView {
                 }
                 "w" if !m.shift && self.tabs.len() > 1 => {
                     self.close_tab(self.active_tab, window, cx);
+                    return;
+                }
+                "w" if cfg!(target_os = "macos") && !m.shift => {
+                    crate::save_window_bounds(window, cx);
+                    window.remove_window();
                     return;
                 }
                 "tab" => {
@@ -2426,7 +2707,7 @@ impl AppView {
                 }
                 d if self.tabs.len() > 1 && matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
                     let n: usize = d.parse().unwrap_or(1);
-                    // Ctrl+9 is the last tab, as in browsers
+                    // As in browsers, the 9 shortcut selects the last tab.
                     let i = if n == 9 { self.tabs.len() - 1 } else { (n - 1).min(self.tabs.len() - 1) };
                     self.switch_tab(i, window, cx);
                     return;
@@ -2490,7 +2771,7 @@ impl AppView {
             self.forward(window, cx);
             return;
         }
-        if m.control && (k == "l" || k == "k") || k == "/" {
+        if primary && (k == "l" || k == "k") || k == "/" {
             let fh = self.search.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
             return;
@@ -2625,11 +2906,10 @@ impl AppView {
                     pl.set_audio_only(a, cx);
                     true
                 }
-                // aspect ratio: Original, Auto, Zoom to fill, Stretch, 21:9...
                 ("z", false) => {
                     let next = crate::player::aspect::next_mode(&store::settings_snapshot().aspect_mode);
                     crate::player::view::set_aspect_mode(next, cx);
-                    crate::ui::toast(cx, tf!("Aspect ratio: {0}", t(crate::player::aspect::label(next))));
+                    toast(cx, tf!("Aspect ratio: {0}", t(crate::player::aspect::label(next))));
                     true
                 }
                 _ => false,
@@ -2682,7 +2962,8 @@ impl AppView {
             .flex_none()
             .items_center()
             .h(px(56.))
-            .pl_4()
+            // macOS: room for the system's window buttons, which fullscreen hides
+            .pl(if cfg!(target_os = "macos") && !window.is_fullscreen() { px(84.) } else { px(16.) })
             .bg(p.bg)
             .child(
                 div()
@@ -2824,10 +3105,10 @@ impl AppView {
                     .items_center()
                     .gap_1()
                     .child(self.render_dl_button(cx))
-                    .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
+                    .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::settings(), window, cx))))
                     .child(self.account_button(cx))
                     .child(drag_gap("drag-c").w_3())
-                    .child(window_controls(maximized, cx)),
+                    .when(!cfg!(target_os = "macos"), |d| d.child(window_controls(maximized, cx))),
             );
         #[cfg(target_os = "linux")]
         let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
@@ -3116,7 +3397,7 @@ impl AppView {
         }
         col = col
             .child(sep())
-            .child(entry("s-set", "settings", "Settings", Route::Settings, route == Route::Settings, cx));
+            .child(entry("s-set", "settings", "Settings", Route::settings(), matches!(route, Route::Settings(_)), cx));
         col.into_any_element()
     }
 
@@ -3890,12 +4171,19 @@ impl Render for AppView {
             ui.viewport = vp;
             ui.shorts = is_shorts;
         }
-        let fullscreen = ui.fullscreen && (is_watch || is_shorts);
+        // on macOS also the green traffic light's fullscreen
+        let fullscreen = (is_watch || is_shorts) && is_fullscreen(window, cx);
         let mut root = div()
             .image_cache(self.images.clone())
             .id("app-root")
             .track_focus(&self.focus)
             .key_context("StreamTube")
+            .on_action(cx.listener(|this, _: &Reload, window, cx| {
+                // the dialog's own text field keeps the shortcut
+                if !this.dialog_input.read(cx).focus_handle(cx).is_focused(window) {
+                    this.refresh(window, cx);
+                }
+            }))
             .size_full()
             .relative()
             .flex()
@@ -3983,7 +4271,7 @@ impl Render for AppView {
             // deferred: drawn above the player, which `Shell` draws over this view
             root = root.children(self.render_drawer(cx).map(deferred));
         }
-        root = root.children(self.render_dl_panel(cx));
+        root = root.children(self.render_dl_panel(cx)).children(self.render_swipe(cx));
         root = root.children(self.render_menu(cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
         root
     }
@@ -4041,6 +4329,10 @@ pub fn restore_window(window: &mut Window) {
     }
     if !window_minimized(window) {
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(window) = crate::macos::native_window(window) {
+        window.deminiaturize(None);
     }
     #[cfg(windows)]
     {
@@ -4143,7 +4435,7 @@ fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
         Route::Watch { id, playlist, start } => {
             cx.new(|cx| watch::WatchPage::new(id.clone(), playlist.clone(), *start, window, cx)).into()
         }
-        Route::Settings => cx.new(|cx| settings::SettingsPage::new(window, cx)).into(),
+        Route::Settings(section) => cx.new(|cx| settings::SettingsPage::new(*section, window, cx)).into(),
         Route::Downloads => cx.new(|cx| downloads::DownloadsPage::new(window, cx)).into(),
     }
 }
@@ -4241,7 +4533,11 @@ fn window_minimized(window: &Window) -> bool {
         }
         false
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::native_window(window).is_some_and(|window| window.isMiniaturized())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = window;
         true
