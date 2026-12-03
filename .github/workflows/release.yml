@@ -73,12 +73,8 @@ jobs:
     with:
       package: true
 
-  macos:
-    needs: check
-    uses: ./.github/workflows/macos.yml
-
   publish:
-    needs: [check, linux, windows, macos]
+    needs: [check, linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write       # create the draft release and upload its files
