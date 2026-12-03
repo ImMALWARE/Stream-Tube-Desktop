@@ -6,12 +6,18 @@ name: Release
 # immutable releases keep the files from being changed.
 #
 # Start it by pushing a version tag (git tag v1.0.3 && git push origin v1.0.3)
-# or from the Actions tab, choosing the tag under "Use workflow from".
+# or from the Actions tab (either a tag or branch main-with-my-changes under
+# "Use workflow from").
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag for main-with-my-changes (optional; defaults to v<version>-custom-<run>)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,25 +32,36 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
+      is_branch: ${{ steps.v.outputs.is_branch }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag matches Cargo.toml
+      - name: Resolve release tag
         id: v
         env:
-          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG_INPUT: ${{ inputs.tag }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          if [ "${{ github.ref_type }}" != "tag" ]; then
-            echo "::error::run this from a version tag, not a branch"
-            exit 1
-          fi
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::tag $TAG does not match the version in Cargo.toml ($version)"
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::tag $REF_NAME does not match the version in Cargo.toml ($version)"
+              exit 1
+            fi
+            tag="$REF_NAME"
+            is_branch=false
+          elif [ "$REF_TYPE" = "branch" ] && [ "$REF_NAME" = "main-with-my-changes" ]; then
+            tag="${TAG_INPUT:-v${version}-custom-${RUN_NUMBER}}"
+            is_branch=true
+          else
+            echo "::error::run this from a version tag or branch main-with-my-changes"
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_branch=$is_branch" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: check
@@ -56,8 +73,12 @@ jobs:
     with:
       package: true
 
+  macos:
+    needs: check
+    uses: ./.github/workflows/macos.yml
+
   publish:
-    needs: [check, linux, windows]
+    needs: [check, linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write       # create the draft release and upload its files
@@ -81,13 +102,28 @@ jobs:
         with:
           subject-path: "dist/*"
 
-      - name: Draft release
+      - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.check.outputs.tag }}
           VERSION: ${{ needs.check.outputs.version }}
+          IS_BRANCH: ${{ needs.check.outputs.is_branch }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
+          if [ "$IS_BRANCH" = "true" ]; then
+            gh release create "$TAG" dist/* --target "$TARGET_SHA" \
+              --title "Stream Tube $TAG" --generate-notes
+            {
+              echo "### Release $TAG is published"
+              echo
+              echo '```'
+              cat dist/SHA256SUMS.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           pre=()
           case "$VERSION" in *-*) pre=(--prerelease) ;; esac
           if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
