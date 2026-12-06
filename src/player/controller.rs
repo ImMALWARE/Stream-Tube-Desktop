@@ -637,7 +637,11 @@ impl Player {
                 }
                 self.loading = false;
                 self.eof = false;
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_flag("pause", self.paused);
+                }
                 self.apply_caption();
+                self.sync_idle(cx);
                 cx.emit(PlayerEvent::Loaded);
                 cx.notify();
             }
@@ -690,7 +694,7 @@ impl Player {
                         }
                     }
                     ("duration", PropValue::Double(d)) => self.duration = d,
-                    ("pause", PropValue::Flag(b)) => {
+                    ("pause", PropValue::Flag(b)) if !self.loading => {
                         self.update_paused(b);
                         self.frame_progress = None;
                     }
@@ -1162,6 +1166,10 @@ impl Player {
     }
 
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.play_with_pause(video, start, false, cx);
+    }
+
+    pub fn play_with_pause(&mut self, video: VideoItem, start: Option<f64>, start_paused: bool, cx: &mut Context<Self>) {
         self.remember_played(&video);
         self.autoplay_next = None;
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
@@ -1170,8 +1178,11 @@ impl Player {
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();
+        let initial_time = start.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
+            self.time = initial_time;
+            self.paused = start_paused;
             self.sync_idle(cx);
             cx.notify();
             return;
@@ -1187,8 +1198,9 @@ impl Player {
         let serial = self.load_serial;
         self.video = Some(video.clone());
         self.loading = true;
+        self.paused = start_paused;
         self.error = None;
-        self.time = 0.0;
+        self.time = initial_time;
         self.last_progress_save = 0.0;
         self.duration = video.duration_secs.unwrap_or(0) as f64;
         self.eof = false;
@@ -1310,7 +1322,7 @@ impl Player {
                             .or_else(|| s.last_speed.filter(|_| s.remember_speed))
                             .unwrap_or(s.default_speed);
                         p.speed = speed;
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -1374,7 +1386,7 @@ impl Player {
                     Ok(info) if info.is_live && info.hls_url.is_some() => {
                         p.streams = Some(Arc::new(info));
                         p.streams_fetched_at = Some(Instant::now());
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     _ => {
                         // the broadcast ended: carry on as a finished video
@@ -1410,7 +1422,7 @@ impl Player {
                             p.storyboard = info.storyboard.clone();
                         }
                         p.streams = Some(Arc::new(info));
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
                         p.loading = false;
